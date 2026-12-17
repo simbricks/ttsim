@@ -4,7 +4,6 @@
 // Per-tile infrastructure: tile init, NOC routing, TDMA, Ethernet, DRAM, debug/config registers.
 #include "sim.h"
 #include "riscv_defines.h"
-#include "topology.h"
 #include "eth_fw_blob.h" // generated
 
 #if TT_ARCH_VERSION == 0
@@ -25,40 +24,6 @@ static inline auto get_tile(uint32_t tile_id) {
     }
 }
 
-static uint32_t logical_harvesting_mask(uint32_t chip_id) {
-    TTSIM_ASSERT(chip_id < g_num_chips);
-#if TT_ARCH_VERSION == 0
-    static constexpr uint32_t N150[] = {0x40};
-    static constexpr uint32_t N300[] = {0x41, 0x05};
-    static constexpr uint32_t T3000[] = {0x220, 0x201, 0x280, 0x201, 0x240, 0x201, 0x201, 0x210};
-    switch (g_num_chips) {
-        case 1: return N150[chip_id];
-        case 2: return N300[chip_id];
-        case 8: return T3000[chip_id];
-        case 32: return 0; // WH Galaxy
-        default: TTSIM_ERROR(ConfigurationError, "unsupported Wormhole topology: num_chips=%d", g_num_chips);
-    }
-#else
-    static constexpr uint32_t P150[] = {0xC0};
-    static constexpr uint32_t P300[] = {0x2080, 0x110};
-    static constexpr uint32_t QUIETBOX_2[] = {0x201, 0x12, 0x300, 0x900};
-    static constexpr uint32_t LOUDBOX[] = {0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80}; // blackhole_8xP150.yaml
-    static constexpr uint32_t BH_GALAXY[] = {
-        0x40,  0x80, 0x200,  0x2000, 0x20,   0x20,  0x4,   0x1,
-        0x8,   0x1,  0x800,  0x2,    0x20,   0x200, 0x800, 0x8,
-        0x2,   0x4,  0x20,   0x2,    0x1000, 0x40,  0x200, 0x20,
-        0x100, 0x10, 0x2000, 0x4,    0x80,   0x100, 0x100, 0x20};
-    switch (g_num_chips) {
-        case 1: return P150[chip_id];
-        case 2: return P300[chip_id];
-        case 4: return QUIETBOX_2[chip_id];
-        case 8: return LOUDBOX[chip_id];
-        case 32: return BH_GALAXY[chip_id];
-        default: TTSIM_ERROR(ConfigurationError, "unsupported Blackhole topology: num_chips=%d", g_num_chips);
-    }
-#endif
-}
-
 #if TT_ARCH_VERSION == 0
 static constexpr uint8_t TENSIX_COLUMNS[] = {1, 2, 3, 4, 6, 7, 8, 9};
 static constexpr uint8_t TENSIX_ROWS[] = {1, 2, 3, 4, 5, 7, 8, 9, 10, 11};
@@ -72,7 +37,7 @@ static constexpr uint8_t GDDR_ROWS[] = {0, 1, 11, 2, 10, 3, 9, 4, 8, 5, 7, 6};
 uint32_t tensix_harvested_row_mask() {
 #if TT_ARCH_VERSION == 0
     // Harvesting mask bits index TENSIX_ROWS, but router_cfg_3 is indexed by physical row.
-    uint32_t logical_mask = logical_harvesting_mask(g_current_chip_id);
+    uint32_t logical_mask = g_chip->identity.harvesting_mask;
     uint32_t physical_mask = 0;
     for (uint32_t row = 0; row < std::size(TENSIX_ROWS); row++) {
         if (logical_mask & (1u << row)) {
@@ -88,7 +53,7 @@ uint32_t tensix_harvested_row_mask() {
 uint32_t tensix_harvested_column_mask() {
 #if TT_ARCH_VERSION == 1
     // Harvesting mask bits index TENSIX_COLUMNS, but router_cfg_1 is indexed by physical column.
-    uint32_t logical_mask = logical_harvesting_mask(g_current_chip_id);
+    uint32_t logical_mask = g_chip->identity.harvesting_mask;
     uint32_t physical_mask = 0;
     for (uint32_t column = 0; column < std::size(TENSIX_COLUMNS); column++) {
         if (logical_mask & (1u << column)) {
@@ -137,7 +102,7 @@ template<char tile_type>
 void base_tile_init(BaseTile *p_tile, uint32_t tile_id) {
     static_assert((tile_type == 'T') || (tile_type == 'E') || (tile_type == 'P') || (tile_type == 'A'));
     uint32_t physical_coord = tile_to_coord(tile_type, tile_id);
-    uint32_t logical_mask = logical_harvesting_mask(g_current_chip_id);
+    uint32_t logical_mask = g_chip->identity.harvesting_mask;
     for (uint32_t noc = 0; noc < NUM_NOCS; noc++) {
         p_tile->router_cfg_1[noc] = NONTENSIX_COL_MASK | tensix_harvested_column_mask();
         p_tile->router_cfg_3[noc] = NONTENSIX_ROW_MASK | tensix_harvested_row_mask();
@@ -275,13 +240,10 @@ void t_tile_init(uint32_t tile_id) {
     p_tile->soft_reset_0 = RISCV_DEBUG_REGS_SOFT_RESET_0_RESET_VALUE;
 }
 
-// Look up the inter-chip Ethernet peer of (current chip, tile_id). Returns false when
-// the tile has no peer (a single chip has no table; an unconnected tile misses).
-static bool eth_peer(uint32_t tile_id, uint32_t *p_chip_id, uint32_t *p_tile_id) {
-    for (const EthLink &link: eth_peer_table()) {
-        if ((link.src_chip == g_current_chip_id) && (link.src_tile == tile_id)) {
-            *p_chip_id = link.dst_chip;
-            *p_tile_id = link.dst_tile;
+// True if any eth tile of the current chip has a peer, i.e. the chip is part of a multi-chip system
+static bool chip_has_eth_peers() {
+    for (const EthPeer &peer: g_chip->eth_peers) {
+        if (peer.connected) {
             return true;
         }
     }
@@ -364,82 +326,9 @@ void p_tile_init() {
 #define TELEM_UPDATE_SPEED_MS 100
 #endif
 
-static uint64_t board_id(uint32_t chip_id) {
 #if TT_ARCH_VERSION == 0
-    switch (g_num_chips) {
-        case 1: return (uint64_t(0x180) << 32) | 1; // N150
-        case 32: return (uint64_t(0x350) << 32) | 1; // WH Galaxy
-        default: {
-            constexpr uint64_t N300_BOARD_ID = uint64_t(0x01000146) << 32 | 0x118320AE;
-            uint32_t serial_offset = (g_num_chips > g_num_mmio_chips) ? (chip_id % g_num_mmio_chips) : 0;
-            return N300_BOARD_ID + serial_offset;
-        }
-    }
-#else
-    switch (g_num_chips) {
-        case 1: return (uint64_t(0x400) << 32) | 1; // P150
-        case 4: return ((uint64_t(0x440) << 32) | 1) + (chip_id / 2); // QuietBox 2: two P300 cards
-        case 8: return (uint64_t(0x400) << 32) | (1 + chip_id); // LoudBox: eight P150 cards
-        case 32: return (uint64_t(0x470) << 32) | 1; // BH Galaxy
-        default: return (uint64_t(0x440) << 32) | 1; // P300
-    }
-#endif
-}
-
-static uint32_t asic_location(uint32_t chip_id) {
-#if TT_ARCH_VERSION == 0
-    switch (g_num_chips) {
-        case 32: return 1 + (chip_id / 4); // WH Galaxy: 1-based slot within the tray (see pci_device_from_bdf)
-        default: return chip_id;
-    }
-#else
-    switch (g_num_chips) {
-        case 8: return 0; // each P150 card has one ASIC
-        case 4: return 1 - (chip_id & 1);
-        case 32: return 1 + (chip_id % 8); // BH Galaxy: 1-based slot within the tray (see pci_device_from_bdf)
-        default: return chip_id;
-    }
-#endif
-}
-
-#if TT_ARCH_VERSION == 1
-static uint32_t pcie_usage(uint32_t chip_id) {
-    if (g_num_chips == 8) {
-        return 1; // each P150 uses its PCIe0 endpoint
-    } else if (g_num_chips <= 4) {
-        return asic_location(chip_id) ? 4 : 1; // the P300's loc-1 ASIC owns the x4 link
-    } else {
-        return (chip_id & 1) ? 4 : 1;
-    }
-}
-#endif
-
-#if TT_ARCH_VERSION == 0
-static uint32_t wh_mangled_board_id(uint32_t chip_id) {
-    uint64_t id = board_id(chip_id);
+static uint32_t wh_mangled_board_id(uint64_t id) {
     return ((id >> 4) & 0xF0000000) | (id & 0x0FFFFFFF);
-}
-
-// Map a remote-queue command's destination mesh coordinate (chip_x, chip_y from sys_addr bits
-// 48-53/54-59) to a chip id. Must match the cluster descriptor's chips: [x, y, ...] coords.
-// n300 is a single row (id == chip_x); the 4x2 mesh (wh_x8/T3000) needs the 2-D grid.
-static uint32_t chip_coord_to_id(uint32_t chip_x, uint32_t chip_y) {
-    if (g_num_chips == 8) { // wh_x8 = T3000 4x2 mesh
-        static constexpr uint8_t GRID[4][2] = {{4, 5}, {0, 1}, {2, 3}, {6, 7}};  // [chip_x][chip_y]
-        return (chip_x < 4 && chip_y < 2) ? GRID[chip_x][chip_y] : g_num_chips;
-    }
-    return chip_y ? g_num_chips : chip_x; // n300: single row of chips, id == chip_x
-}
-
-static uint32_t chip_id_to_coord(uint32_t chip_id) {
-    for (uint32_t chip_y = 0; chip_y < 64; chip_y++) {
-        for (uint32_t chip_x = 0; chip_x < 64; chip_x++) {
-            if (chip_coord_to_id(chip_x, chip_y) == chip_id) {
-                return chip_x | (chip_y << 6);
-            }
-        }
-    }
-    TTSIM_UNREACHABLE("chip id has no matching coord %d", chip_id);
 }
 
 static constexpr uint32_t ETH_FW_ROUTE_TABLE_ADDR = 0x14D00; // must match eth fw
@@ -448,24 +337,25 @@ static void eth_fw_write_topology_tables(uint32_t tile_id) {
     uint8_t *sram = &g_e_tiles[tile_id].sram[0];
     uint32_t n = 0;
     // Route forward table: The sibling eth tiles that are directly connected to the remote chip
-    for (const EthLink &link: eth_peer_table()) {
-        if (link.src_chip != g_current_chip_id) {
+    for (uint32_t src_tile = 0; src_tile < std::size(g_chip->eth_peers); src_tile++) {
+        const EthPeer &peer = g_chip->eth_peers[src_tile];
+        if (!peer.connected) {
             continue;
         }
-        mem_wr<uint32_t>(&sram[ETH_FW_ROUTE_TABLE_ADDR + 4 + 8 * n + 0], chip_id_to_coord(link.dst_chip));
-        mem_wr<uint32_t>(&sram[ETH_FW_ROUTE_TABLE_ADDR + 4 + 8 * n + 4], tile_to_coord('E', link.src_tile));
+        mem_wr<uint32_t>(&sram[ETH_FW_ROUTE_TABLE_ADDR + 4 + 8 * n + 0], peer.mesh_coord);
+        mem_wr<uint32_t>(&sram[ETH_FW_ROUTE_TABLE_ADDR + 4 + 8 * n + 4], tile_to_coord('E', src_tile));
         n++;
     }
     mem_wr<uint32_t>(&sram[ETH_FW_ROUTE_TABLE_ADDR], n);
 
-    // Broadcast forward table: the distinct tunneled-remote peer chips (id >= g_num_mmio_chips) this chip
+    // Broadcast forward table: the distinct tunneled-remote peer chips (those without PCIe) this chip
     // forwards an eth broadcast to. MMIO-sibling peers are excluded here.
     uint32_t bn = 0;
-    for (const EthLink &link: eth_peer_table()) {
-        if (link.src_chip != g_current_chip_id || link.dst_chip < g_num_mmio_chips) {
+    for (const EthPeer &peer: g_chip->eth_peers) {
+        if (!peer.connected || peer.pcie) {
             continue;
         }
-        uint32_t coord = chip_id_to_coord(link.dst_chip);
+        uint32_t coord = peer.mesh_coord;
         bool dup = false;
         for (uint32_t j = 0; j < bn; j++) {
             if (mem_rd<uint32_t>(&sram[ETH_FW_BCAST_TABLE_ADDR + 4 + 4 * j]) == coord) {
@@ -493,14 +383,14 @@ static constexpr uint32_t eth_jal_x0(uint32_t target) {
 // transport is modeled separately), derived from the same ETH_PEER_TABLE used for
 // delivery so the advertised topology cannot drift from the routed one.
 static void wh_x2_eth_link_init(uint32_t tile_id) {
-    if (g_num_chips == 1) {
+    if (!chip_has_eth_peers()) {
         return;
     }
     constexpr uint32_t eth_fw_base = 0x13000;
     constexpr uint32_t eth_fw_scratch_base = 0x14800;
     EthTile *p_tile = &g_e_tiles[tile_id];
-    uint32_t remote_chip_id = 0;
-    uint32_t remote_eth_id = 0;
+    const ChipIdentity &local = g_chip->identity;
+    const EthPeer &peer = g_chip->eth_peers[tile_id];
     static_assert(eth_fw_base + sizeof(eth_fw_blob) <= eth_fw_scratch_base);
     memcpy(&p_tile->sram[eth_fw_base], eth_fw_blob, sizeof(eth_fw_blob));
     ttsim_rv32_set_core_active('E', tile_id, 0, true);
@@ -508,18 +398,18 @@ static void wh_x2_eth_link_init(uint32_t tile_id) {
     p_tile->rv32[0].pc = eth_fw_base;
     mem_wr<uint32_t>(&p_tile->sram[0], eth_jal_x0(eth_fw_base)); // seed reset pc with jump to fw
     eth_fw_write_topology_tables(tile_id);
-    if (eth_peer(tile_id, &remote_chip_id, &remote_eth_id)) {
+    if (peer.connected) {
         p_tile->ierisc_reset_pc = eth_fw_base;
         mem_wr<uint32_t>(&p_tile->sram[0x1104], 1); // ETH_TRAIN_STATUS_ADDR = LINK_TRAIN_SUCCESS
-        mem_wr<uint32_t>(&p_tile->sram[0x104C], g_num_chips == 32); // ROUTING_FIRMWARE_STATE: 1 = disabled on 6U
-        mem_wr<uint32_t>(&p_tile->sram[0x1EC0 + 4 * 64], wh_mangled_board_id(g_current_chip_id)); // local board id lo
-        mem_wr<uint32_t>(&p_tile->sram[0x1EC0 + 4 * 65], g_current_chip_id); // local ASIC id hi
-        mem_wr<uint32_t>(&p_tile->sram[0x1EC0 + 4 * 72], wh_mangled_board_id(remote_chip_id)); // remote board id lo
-        mem_wr<uint32_t>(&p_tile->sram[0x1EC0 + 4 * 73], remote_chip_id); // remote ASIC id hi
-        mem_wr<uint32_t>(&p_tile->sram[0x1EC0 + 4 * 76], remote_eth_id); // remote eth id
-        mem_wr<uint32_t>(&p_tile->sram[0x1EC0 + 4 * 77], wh_mangled_board_id(remote_chip_id)); // remote board type
-        uint32_t local_coord = chip_id_to_coord(g_current_chip_id);
-        uint32_t remote_coord = chip_id_to_coord(remote_chip_id);
+        mem_wr<uint32_t>(&p_tile->sram[0x104C], local.routing_disabled); // ROUTING_FIRMWARE_STATE: 1 = disabled on 6U
+        mem_wr<uint32_t>(&p_tile->sram[0x1EC0 + 4 * 64], wh_mangled_board_id(local.board_id)); // local board id lo
+        mem_wr<uint32_t>(&p_tile->sram[0x1EC0 + 4 * 65], local.chip_id); // local ASIC id hi
+        mem_wr<uint32_t>(&p_tile->sram[0x1EC0 + 4 * 72], wh_mangled_board_id(peer.board_id)); // remote board id lo
+        mem_wr<uint32_t>(&p_tile->sram[0x1EC0 + 4 * 73], peer.chip_id); // remote ASIC id hi
+        mem_wr<uint32_t>(&p_tile->sram[0x1EC0 + 4 * 76], peer.tile_id); // remote eth id
+        mem_wr<uint32_t>(&p_tile->sram[0x1EC0 + 4 * 77], wh_mangled_board_id(peer.board_id)); // remote board type
+        uint32_t local_coord = local.mesh_coord;
+        uint32_t remote_coord = peer.mesh_coord;
         mem_wr<uint32_t>(&p_tile->sram[0x1100 + 4 * 2],
             ((local_coord & 0x3F) << 16) | (((local_coord >> 6) & 0x3F) << 24)); // NODE_INFO local x[23:16] y[31:24]
         mem_wr<uint32_t>(&p_tile->sram[0x1100 + 4 * 9],
@@ -532,12 +422,13 @@ static void wh_x2_eth_link_init(uint32_t tile_id) {
 #if TT_ARCH_VERSION == 1
 // Boot the mock eth base FW
 static void bh_eth_link_init(uint32_t tile_id) {
-    if (g_num_chips == 1) {
+    if (!chip_has_eth_peers()) {
         return;
     }
     EthTile *p_tile = &g_e_tiles[tile_id];
-    uint32_t remote_chip = 0, remote_eth = 0;
-    bool peered = eth_peer(tile_id, &remote_chip, &remote_eth);
+    const ChipIdentity &local = g_chip->identity;
+    const EthPeer &peer = g_chip->eth_peers[tile_id];
+    bool peered = peer.connected;
     constexpr uint32_t eth_fw_base = 0x76000; // must match fw/eth/rules.py
     constexpr uint32_t eth_fw_peer_flag = 0x75FFC; // must match fw/eth/bh_eth_fw.c
     static_assert(eth_fw_base + sizeof(eth_fw_blob) <= 0x7CC00); // fw fits below boot_results
@@ -546,24 +437,21 @@ static void bh_eth_link_init(uint32_t tile_id) {
     if (peered) {
         mem_wr<uint32_t>(&p_tile->sram[0x7CC04], 1); // eth_status.port_status = PORT_UP
         // The fw's chip_info inputs (layout per fw/eth/bh_eth_fw.c). The one committed fw image
-        // serves every Blackhole config, so anything that depends on the chip count is resolved here.
+        // serves every Blackhole system, so anything that depends on the system is resolved here.
         constexpr uint32_t LOCAL = 0x75FC8, REMOTE = LOCAL + 24; // must match fw/eth/bh_eth_fw.c
-        uint64_t local_board_id = board_id(g_current_chip_id);
-        uint64_t remote_board_id = board_id(remote_chip);
-        mem_wr<uint32_t>(&p_tile->sram[LOCAL + 0], asic_location(g_current_chip_id)); // asic_location
+        mem_wr<uint32_t>(&p_tile->sram[LOCAL + 0], local.asic_location); // asic_location
         mem_wr<uint32_t>(&p_tile->sram[LOCAL + 4], tile_id); // eth_id
-        mem_wr<uint32_t>(&p_tile->sram[LOCAL + 8], uint32_t(local_board_id >> 32)); // board_id_hi
-        mem_wr<uint32_t>(&p_tile->sram[LOCAL + 12], uint32_t(local_board_id)); // board_id_lo
+        mem_wr<uint32_t>(&p_tile->sram[LOCAL + 8], uint32_t(local.board_id >> 32)); // board_id_hi
+        mem_wr<uint32_t>(&p_tile->sram[LOCAL + 12], uint32_t(local.board_id)); // board_id_lo
         mem_wr<uint32_t>(&p_tile->sram[LOCAL + 16], 0); // asic_id_hi
-        mem_wr<uint32_t>(&p_tile->sram[LOCAL + 20], 1 + g_current_chip_id); // asic_id_lo
-        mem_wr<uint32_t>(&p_tile->sram[REMOTE + 0], asic_location(remote_chip)); // asic_location
-        mem_wr<uint32_t>(&p_tile->sram[REMOTE + 4], remote_eth); // eth_id
-        mem_wr<uint32_t>(&p_tile->sram[REMOTE + 8], uint32_t(remote_board_id >> 32)); // board_id_hi
-        mem_wr<uint32_t>(&p_tile->sram[REMOTE + 12], uint32_t(remote_board_id)); // board_id_lo
+        mem_wr<uint32_t>(&p_tile->sram[LOCAL + 20], 1 + local.chip_id); // asic_id_lo
+        mem_wr<uint32_t>(&p_tile->sram[REMOTE + 0], peer.asic_location); // asic_location
+        mem_wr<uint32_t>(&p_tile->sram[REMOTE + 4], peer.tile_id); // eth_id
+        mem_wr<uint32_t>(&p_tile->sram[REMOTE + 8], uint32_t(peer.board_id >> 32)); // board_id_hi
+        mem_wr<uint32_t>(&p_tile->sram[REMOTE + 12], uint32_t(peer.board_id)); // board_id_lo
         mem_wr<uint32_t>(&p_tile->sram[REMOTE + 16], 0); // asic_id_hi
-        mem_wr<uint32_t>(&p_tile->sram[REMOTE + 20], 1 + remote_chip); // asic_id_lo
-        // P150 base FW before 18.12 numbers logical channels after the four PCIe SerDes channels.
-        mem_wr<uint32_t>(&p_tile->sram[REMOTE + 24], (g_num_chips == 8) ? (remote_eth - 4) : remote_eth); // logical_eth_id
+        mem_wr<uint32_t>(&p_tile->sram[REMOTE + 20], 1 + peer.chip_id); // asic_id_lo
+        mem_wr<uint32_t>(&p_tile->sram[REMOTE + 24], peer.logical_eth_id); // logical_eth_id
     }
     ttsim_rv32_set_core_active('E', tile_id, 0, true);
     p_tile->rv32[0].pc = eth_fw_base;
@@ -602,15 +490,16 @@ void a_tile_init() {
     g_a_tile.scratch_ram[11] = ARC_CSM_BASE + ARC_MSG_QCB_CSM_OFFSET; // message-queue control block ptr
 #endif
 
-    // Not static: the table captures g_current_chip_id (ASIC_ID / ASIC_LOCATION below), so
+    // Not static: the table captures the chip's identity (ASIC_ID / ASIC_LOCATION below), so
     // it must be rebuilt for each chip rather than frozen at the first chip's a_tile_init.
-    uint64_t chip_board_id = board_id(g_current_chip_id);
-    uint32_t chip_asic_location = asic_location(g_current_chip_id);
+    const ChipIdentity &identity = g_chip->identity;
+    uint64_t chip_board_id = identity.board_id;
+    uint32_t chip_asic_location = identity.asic_location;
 #if TT_ARCH_VERSION == 1
-    uint32_t chip_pcie_usage = pcie_usage(g_current_chip_id);
+    uint32_t chip_pcie_usage = identity.pcie_usage;
     uint32_t enabled_tensix_cols = tensix_enabled_column_telemetry();
 #endif
-    bool any_rows_harvested = logical_harvesting_mask(g_current_chip_id) != 0;
+    bool any_rows_harvested = identity.harvesting_mask != 0;
 
     const struct {
         uint16_t tag;
@@ -618,7 +507,7 @@ void a_tile_init() {
     } telem[] = {
         {1, uint32_t(chip_board_id >> 32)},
         {2, uint32_t(chip_board_id)},
-        {3, 1 + g_current_chip_id},     // ASIC_ID
+        {3, 1 + identity.chip_id},     // ASIC_ID
         {4, any_rows_harvested},        // HARVESTING_STATE
         {11, 40u << 16},                // ASIC_TEMPERATURE: 40 C
         {13, 35u << 16},                // BOARD_TEMPERATURE: 35 C
@@ -638,7 +527,7 @@ void a_tile_init() {
         {36, ENABLED_GDDR_MASK},        // ENABLED_GDDR
         {37, ENABLED_L2CPU_MASK},       // ENABLED_L2CPU
         {61, 0x0},                      // ASIC_ID_HIGH
-        {62, 1 + g_current_chip_id},    // ASIC_ID_LOW
+        {62, 1 + identity.chip_id},    // ASIC_ID_LOW
         {66, AICLK_MHZ},                // AICLK_ARB_MAX: arbiter index 0, AICLK unclamped
 #endif
     };
@@ -2014,6 +1903,44 @@ static uint32_t eth_txq_regs_rd32(uint32_t tile_id, uint32_t offset) {
     }
 }
 
+// The receiving end of an eth link, on the current chip: data arriving into eth tile tile_id's sram
+void eth_rx_data(uint32_t tile_id, uint32_t dest_addr, const void *p_src, uint32_t size_bytes) {
+    EthTile *p_tile = &g_e_tiles[tile_id];
+    eth_set_busy(p_tile);
+    memcpy(&p_tile->sram[dest_addr], p_src, size_bytes);
+}
+
+// The receiving end of an eth link, on the current chip: a remote register write to eth tile tile_id
+void eth_rx_reg_wr(uint32_t tile_id, uint32_t dest_addr, uint32_t data) {
+    tile_wr_bytes(tile_to_coord('E', tile_id), dest_addr, &data, sizeof(data));
+}
+
+// Deliver eth data sent by the current chip's eth tile tile_id to the far end of its link
+static void eth_deliver_data(uint32_t tile_id, uint32_t dest_addr, const void *p_src, uint32_t size_bytes) {
+    if (g_runtime_topology) {
+        libttsim_eth_tx_data(tile_id, dest_addr, p_src, size_bytes); // the far end runs outside this library
+        return;
+    }
+    const EthPeer &peer = g_chip->eth_peers[tile_id];
+    uint32_t saved_chip_id = g_current_chip_id;
+    ttsim_select_chip(peer.chip_id);
+    eth_rx_data(peer.tile_id, dest_addr, p_src, size_bytes);
+    ttsim_select_chip(saved_chip_id);
+}
+
+// Deliver a remote register write sent by the current chip's eth tile tile_id to the far end of its link
+static void eth_deliver_reg_wr(uint32_t tile_id, uint32_t dest_addr, uint32_t data) {
+    if (g_runtime_topology) {
+        libttsim_eth_tx_reg_wr(tile_id, dest_addr, data); // the far end runs outside this library
+        return;
+    }
+    const EthPeer &peer = g_chip->eth_peers[tile_id];
+    uint32_t saved_chip_id = g_current_chip_id;
+    ttsim_select_chip(peer.chip_id);
+    eth_rx_reg_wr(peer.tile_id, dest_addr, data);
+    ttsim_select_chip(saved_chip_id);
+}
+
 static void eth_txq_regs_wr32(uint32_t tile_id, uint32_t offset, uint32_t data) {
     TTSIM_VERIFY(!(offset & 3), UndefinedBehavior, "misaligned offset=0x%x", offset);
     EthTile *p_tile = &g_e_tiles[tile_id];
@@ -2043,9 +1970,7 @@ static void eth_txq_regs_wr32(uint32_t tile_id, uint32_t offset, uint32_t data) 
                 TTSIM_VERIFY(!(start_addr & 15), UndefinedBehavior, "eth_txq_transfer_start_addr=0x%x", start_addr);
                 TTSIM_VERIFY(!(size_bytes & 15), UndefinedBehavior, "eth_txq_transfer_size_bytes=0x%x", size_bytes);
                 TTSIM_VERIFY(!(dest_addr & 15), UndefinedBehavior, "eth_txq_dest_addr=0x%x", dest_addr);
-                uint32_t remote_chip_id = 0;
-                uint32_t remote_tile_id = 0;
-                TTSIM_VERIFY(eth_peer(tile_id, &remote_chip_id, &remote_tile_id), UnimplementedFunctionality,
+                TTSIM_VERIFY(g_chip->eth_peers[tile_id].connected, UnimplementedFunctionality,
                     "eth_txq_cmd=0x%x tile_id=%d", data, tile_id);
                 TTSIM_VERIFY(in_bounds(start_addr, size_bytes, ETH_SRAM_SIZE), UndefinedBehavior,
                     "eth_txq_transfer_start_addr=0x%x eth_txq_transfer_size_bytes=0x%x", start_addr, size_bytes);
@@ -2055,11 +1980,7 @@ static void eth_txq_regs_wr32(uint32_t tile_id, uint32_t offset, uint32_t data) 
                 // here, at the command. Blackhole reads it as each packet is sent, which can be well after CMD_ONGOING
                 // clears (behind earlier packets on the queue), and again for a resend, so a sender that rewrites the
                 // source before the receiver has acknowledged the data sends the new bytes there, never here.
-                uint32_t saved_chip_id = g_current_chip_id;
-                ttsim_select_chip(remote_chip_id);
-                eth_set_busy(&g_e_tiles[remote_tile_id]);
-                memcpy(&g_e_tiles[remote_tile_id].sram[dest_addr], &p_tile->sram[start_addr], size_bytes);
-                ttsim_select_chip(saved_chip_id);
+                eth_deliver_data(tile_id, dest_addr, &p_tile->sram[start_addr], size_bytes);
                 p_tile->eth_txq_cmd[queue_id] = 0;
             } else if (data == 4) {
 #if TT_ARCH_VERSION == 0
@@ -2068,20 +1989,13 @@ static void eth_txq_regs_wr32(uint32_t tile_id, uint32_t offset, uint32_t data) 
                 TTSIM_VERIFY(queue_id != 2, UnimplementedFunctionality, "queue_id=%d", queue_id);
 #endif
                 TTSIM_VERIFY(!(p_tile->eth_txq_dest_addr[queue_id] & 3), UndefinedBehavior, "eth_txq_dest_addr=0x%x", p_tile->eth_txq_dest_addr[queue_id]);
-                uint32_t remote_chip_id = 0;
-                uint32_t remote_tile_id = 0;
-                TTSIM_VERIFY(eth_peer(tile_id, &remote_chip_id, &remote_tile_id), UnimplementedFunctionality,
+                TTSIM_VERIFY(g_chip->eth_peers[tile_id].connected, UnimplementedFunctionality,
                     "eth_txq_cmd=0x%x tile_id=%d", data, tile_id);
                 // eth_write_remote_reg (ETH_TXQ_CMD_START_REG): 32-bit MMIO write to the peer eth tile
-                uint32_t saved_chip_id = g_current_chip_id;
                 uint32_t dest_addr = p_tile->eth_txq_dest_addr[queue_id];
                 TTSIM_VERIFY((dest_addr >= NOC_OVERLAY_BASE) && (dest_addr <= NOC_OVERLAY_LIMIT), UnsupportedFunctionality,
                     "remote register write: eth_txq_dest_addr=0x%x is not an overlay stream register", dest_addr);
-                uint32_t remote_reg_data = p_tile->eth_txq_remote_reg_data[queue_id];
-                ttsim_select_chip(remote_chip_id);
-                uint32_t coord = tile_to_coord('E', remote_tile_id);
-                tile_wr_bytes(coord, dest_addr, &remote_reg_data, sizeof(remote_reg_data));
-                ttsim_select_chip(saved_chip_id);
+                eth_deliver_reg_wr(tile_id, dest_addr, p_tile->eth_txq_remote_reg_data[queue_id]);
                 p_tile->eth_txq_cmd[queue_id] = 0;
             } else {
                 TTSIM_ERROR(UnsupportedFunctionality, "eth_txq_cmd=0x%x", data);
@@ -2567,10 +2481,10 @@ static uint32_t arc_reset_unit_rd32(uint32_t offset) {
     }
 }
 
-static uint32_t arc_harvesting_mask(uint32_t chip_id) {
+static uint32_t arc_harvesting_mask() {
 #if TT_ARCH_VERSION == 0
     constexpr uint8_t LOGICAL_TO_ARC_BIT[] = {1, 3, 5, 7, 9, 8, 6, 4, 2, 0};
-    uint32_t logical_mask = logical_harvesting_mask(chip_id);
+    uint32_t logical_mask = g_chip->identity.harvesting_mask;
     uint32_t arc_mask = 0;
     for (uint32_t row = 0; row < std::size(LOGICAL_TO_ARC_BIT); row++) {
         if (logical_mask & (1u << row)) {
@@ -2579,7 +2493,7 @@ static uint32_t arc_harvesting_mask(uint32_t chip_id) {
     }
     return arc_mask;
 #else
-    return logical_harvesting_mask(chip_id);
+    return g_chip->identity.harvesting_mask;
 #endif
 }
 
@@ -2597,7 +2511,7 @@ static void arc_service_message(uint8_t code, uint32_t *resp) {
             break;
 #endif
         case 0x57: // ARC_GET_HARVESTING
-            *resp = arc_harvesting_mask(g_current_chip_id);
+            *resp = arc_harvesting_mask();
             break;
         case 0x58: // SET_ETH_DRAM_TRAINED_STATUS
             *resp = 1; // report DRAM training complete

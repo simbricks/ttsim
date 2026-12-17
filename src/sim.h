@@ -583,6 +583,32 @@ struct DramChannel {
     uint8_t *p_mem;
 };
 
+// A chip's identity within its system: what it reports about itself (ARC telemetry, eth link training) and which of
+// its Tensix rows or columns are harvested. Set for every chip before any chip initializes.
+struct ChipIdentity {
+    uint32_t chip_id; // id within the system; the chip reports ASIC id 1 + chip_id
+    uint64_t board_id;
+    uint32_t asic_location; // position of the ASIC on its board
+    uint32_t harvesting_mask; // logical: bits index TENSIX_ROWS (WH) or TENSIX_COLUMNS (BH)
+    bool pcie; // has a host PCIe link
+    uint32_t pcie_usage; // BH: which PCIe endpoint its board uses (telemetry PCIE_USAGE)
+    uint32_t mesh_coord; // WH: the chip's coordinate in eth fw routing, x[5:0] y[11:6]
+    bool routing_disabled; // WH: eth fw routing off (ROUTING_FIRMWARE_STATE), as on the 6U Galaxy
+};
+
+// The far end of an eth tile's link: the remote eth tile and as much of its chip's identity as link training and the
+// eth fw use
+struct EthPeer {
+    bool connected;
+    uint32_t tile_id; // remote eth tile
+    uint32_t chip_id;
+    uint64_t board_id;
+    uint32_t asic_location;
+    uint32_t mesh_coord; // WH
+    bool pcie;
+    uint32_t logical_eth_id; // BH: the remote eth tile's channel number as the remote's base fw counts channels
+};
+
 struct ChipState {
     TensixTile t_tiles[NUM_T_TILES];
     EthTile e_tiles[NUM_E_TILES];
@@ -592,11 +618,14 @@ struct ChipState {
     uint64_t rv32_cores_active;
     uint64_t t_tiles_busy[(NUM_T_TILES + 63) / 64]; // T tiles that may have a core or Tensix pipe active
     bool t_tile_cores_paused; // some T tile has a core in rv32_cores_paused
+    ChipIdentity identity;
+    EthPeer eth_peers[NUM_E_TILES]; // indexed by eth tile
 };
 
 // The chip count is known only to sim.cpp, so every other file builds once for all configurations.
 extern const uint32_t g_num_chips;
 extern const uint32_t g_num_mmio_chips; // chips 0 to g_num_mmio_chips - 1 have a host PCIe link
+extern const bool g_runtime_topology; // a topology-free build: one chip, its identity and eth peers set at runtime
 extern ChipState g_chips[]; // not hidden: small-model code then reaches it through the GOT, wherever -mcmodel=medium puts it
 extern uint32_t g_current_chip_id;
 extern ChipState *g_chip; // &g_chips[g_current_chip_id]
@@ -623,10 +652,13 @@ static inline void eth_set_busy(EthTile *p_tile) {
 
 void libttsim_pci_dma_mem_rd_bytes(uint64_t paddr, void *p, uint32_t size);
 void libttsim_pci_dma_mem_wr_bytes(uint64_t paddr, const void *p, uint32_t size);
+void libttsim_eth_tx_data(uint32_t eth_tile, uint32_t dest_addr, const void *p, uint32_t size);
+void libttsim_eth_tx_reg_wr(uint32_t eth_tile, uint32_t dest_addr, uint32_t data);
 
 void ttsim_init();
 void ttsim_exit();
 void ttsim_select_chip(uint32_t chip_id);
+void ttsim_compiled_topology_init();
 bool ttsim_rv32_get_core_active(char tile_type, uint32_t tile_id, uint32_t rv32_id);
 void ttsim_rv32_set_core_active(char tile_type, uint32_t tile_id, uint32_t rv32_id, bool active);
 void ttsim_heartbeat();
@@ -672,3 +704,5 @@ std::pair<bool, uint64_t> tile_mmio_rd64(char tile_type, uint32_t tile_id, uint3
 [[nodiscard]] bool tile_mmio_wr64(char tile_type, uint32_t tile_id, uint32_t riscv_id, uint64_t addr, uint64_t data);
 void tile_rd_bytes(uint32_t coord, uint64_t addr, void *p, uint32_t size);
 void tile_wr_bytes(uint32_t coord, uint64_t addr, const void *p, uint32_t size);
+void eth_rx_data(uint32_t tile_id, uint32_t dest_addr, const void *p_src, uint32_t size_bytes);
+void eth_rx_reg_wr(uint32_t tile_id, uint32_t dest_addr, uint32_t data);

@@ -11,6 +11,11 @@ const uint32_t g_num_mmio_chips = NUM_MMIO_CHIPS;
 #if defined(NUM_MEM_CHIPS)
 const uint32_t g_num_mem_chips = NUM_MEM_CHIPS;
 #endif
+#if defined(TTSIM_DIST)
+const bool g_runtime_topology = true; // the chip's identity and eth peers are set through the API (libttsim.cpp)
+#else
+const bool g_runtime_topology = false; // the compiled-in system's tables give them (topology.cpp)
+#endif
 ChipState g_chips[std::max(NUM_CHIPS, NUM_MMIO_CHIPS)]; // an MMIO chip's PCIe tile lives here even with no chip behind it
 uint32_t g_current_chip_id;
 ChipState *g_chip = g_chips;
@@ -21,6 +26,9 @@ uint64_t ttsim_get_clock() {
 }
 
 void ttsim_init() {
+    if (!g_runtime_topology) {
+        ttsim_compiled_topology_init(); // every chip's identity and eth peers, before any chip initializes
+    }
     for (uint32_t chip_id = 0; chip_id < g_num_chips; chip_id++) {
         ttsim_select_chip(chip_id);
         p_tile_init();

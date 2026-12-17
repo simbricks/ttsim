@@ -69,10 +69,42 @@ struct FpEnvGuard {
 static bool s_ttsim_running = false;
 static void (*s_pfn_libttsim_pci_dma_mem_rd_bytes)(uint64_t paddr, void *p, uint32_t size);
 static void (*s_pfn_libttsim_pci_dma_mem_wr_bytes)(uint64_t paddr, const void *p, uint32_t size);
+static void (*s_pfn_libttsim_eth_tx_data)(uint32_t eth_tile, uint32_t dest_addr, const void *p, uint32_t size);
+static void (*s_pfn_libttsim_eth_tx_reg_wr)(uint32_t eth_tile, uint32_t dest_addr, uint32_t data);
+static bool s_chip_identity_set = false;
+
+// A topology-free build has a single chip slot, which the runtime identity and eth peers describe
+static ChipState *runtime_chip() {
+    TTSIM_VERIFY(g_runtime_topology, ConfigurationError, "only a topology-free build (*_dist) takes its topology at runtime");
+    return &g_chips[0];
+}
+
+// Check the runtime topology before the chip initializes from it
+static void verify_runtime_topology() {
+    const ChipState *p_chip = runtime_chip();
+    TTSIM_VERIFY(s_chip_identity_set, ConfigurationError, "libttsim_set_chip_identity must be called before libttsim_init");
+    for (uint32_t eth_tile = 0; eth_tile < std::size(p_chip->eth_peers); eth_tile++) {
+        const EthPeer &peer = p_chip->eth_peers[eth_tile];
+        if (!peer.connected) {
+            continue;
+        }
+        TTSIM_VERIFY(s_pfn_libttsim_eth_tx_data, ConfigurationError,
+            "eth peers need libttsim_set_eth_callbacks before libttsim_init");
+        TTSIM_VERIFY(peer.chip_id != p_chip->identity.chip_id, ConfigurationError,
+            "eth_tile=%d is linked to its own chip (chip_id=%d)", eth_tile, peer.chip_id);
+#if TT_ARCH_VERSION == 0
+        TTSIM_VERIFY(peer.mesh_coord != p_chip->identity.mesh_coord, ConfigurationError,
+            "eth_tile=%d: peer chip_id=%d has this chip's mesh coordinate", eth_tile, peer.chip_id);
+#endif
+    }
+}
 
 extern "C" API_EXPORT void libttsim_init() {
     FpEnvGuard fpenv_guard;
     TTSIM_VERIFY(!s_ttsim_running, ConfigurationError, "sim is already running");
+    if (g_runtime_topology) {
+        verify_runtime_topology();
+    }
     ttsim_init();
     pcie_init();
     s_ttsim_running = true;
@@ -93,6 +125,109 @@ extern "C" API_EXPORT void libttsim_set_pci_dma_mem_callbacks(
     TTSIM_VERIFY(!s_ttsim_running, ConfigurationError, "sim is already running");
     s_pfn_libttsim_pci_dma_mem_rd_bytes = pci_dma_mem_rd;
     s_pfn_libttsim_pci_dma_mem_wr_bytes = pci_dma_mem_wr;
+}
+
+// Topology-free builds only, before libttsim_init: the chip's identity within its system
+extern "C" API_EXPORT void libttsim_set_chip_identity(uint32_t chip_id, uint64_t board_id, uint32_t asic_location,
+    uint32_t harvesting_mask, uint32_t pcie, uint32_t pcie_usage, uint32_t mesh_x, uint32_t mesh_y,
+    uint32_t routing_disabled) {
+    FpEnvGuard fpenv_guard;
+    TTSIM_VERIFY(!s_ttsim_running, ConfigurationError, "sim is already running");
+    ChipState *p_chip = runtime_chip();
+    TTSIM_VERIFY(!s_chip_identity_set, ConfigurationError, "chip identity is already set");
+    TTSIM_VERIFY((pcie <= 1) && (routing_disabled <= 1), ConfigurationError, "pcie=%d routing_disabled=%d",
+        pcie, routing_disabled);
+    TTSIM_VERIFY((mesh_x < 64) && (mesh_y < 64), ConfigurationError, "mesh_x=%d mesh_y=%d", mesh_x, mesh_y);
+#if TT_ARCH_VERSION == 0
+    // One harvesting bit per Tensix row; the PCIe usage telemetry is Blackhole's
+    TTSIM_VERIFY(!(harvesting_mask >> 10), ConfigurationError, "harvesting_mask=0x%x", harvesting_mask);
+    TTSIM_VERIFY(pcie_usage == 0, ConfigurationError, "pcie_usage=%d", pcie_usage);
+#else
+    // One harvesting bit per Tensix column; the eth fw mesh and its routing are Wormhole's
+    TTSIM_VERIFY(!(harvesting_mask >> 14), ConfigurationError, "harvesting_mask=0x%x", harvesting_mask);
+    TTSIM_VERIFY((mesh_x == 0) && (mesh_y == 0) && !routing_disabled, ConfigurationError,
+        "mesh_x=%d mesh_y=%d routing_disabled=%d", mesh_x, mesh_y, routing_disabled);
+#endif
+    ChipIdentity *p_identity = &p_chip->identity;
+    p_identity->chip_id = chip_id;
+    p_identity->board_id = board_id;
+    p_identity->asic_location = asic_location;
+    p_identity->harvesting_mask = harvesting_mask;
+    p_identity->pcie = pcie;
+    p_identity->pcie_usage = pcie_usage;
+    p_identity->mesh_coord = mesh_x | (mesh_y << 6);
+    p_identity->routing_disabled = routing_disabled;
+    s_chip_identity_set = true;
+}
+
+// Topology-free builds only, before libttsim_init: what the link of eth tile eth_tile reaches at its far end
+extern "C" API_EXPORT void libttsim_set_eth_peer(uint32_t eth_tile, uint32_t remote_chip_id, uint32_t remote_eth_tile,
+    uint64_t remote_board_id, uint32_t remote_asic_location, uint32_t remote_mesh_x, uint32_t remote_mesh_y,
+    uint32_t remote_pcie, uint32_t remote_logical_eth_id) {
+    FpEnvGuard fpenv_guard;
+    TTSIM_VERIFY(!s_ttsim_running, ConfigurationError, "sim is already running");
+    ChipState *p_chip = runtime_chip();
+    TTSIM_VERIFY(eth_tile < std::size(p_chip->eth_peers), ConfigurationError, "eth_tile=%d", eth_tile);
+    TTSIM_VERIFY(remote_eth_tile < std::size(p_chip->eth_peers), ConfigurationError, "remote_eth_tile=%d",
+        remote_eth_tile);
+    TTSIM_VERIFY(!p_chip->eth_peers[eth_tile].connected, ConfigurationError, "eth_tile=%d already has a peer", eth_tile);
+    TTSIM_VERIFY(remote_pcie <= 1, ConfigurationError, "remote_pcie=%d", remote_pcie);
+    TTSIM_VERIFY((remote_mesh_x < 64) && (remote_mesh_y < 64), ConfigurationError, "remote_mesh_x=%d remote_mesh_y=%d",
+        remote_mesh_x, remote_mesh_y);
+#if TT_ARCH_VERSION == 1
+    TTSIM_VERIFY((remote_mesh_x == 0) && (remote_mesh_y == 0), ConfigurationError, "remote_mesh_x=%d remote_mesh_y=%d",
+        remote_mesh_x, remote_mesh_y);
+#endif
+    EthPeer *p_peer = &p_chip->eth_peers[eth_tile];
+    p_peer->connected = true;
+    p_peer->tile_id = remote_eth_tile;
+    p_peer->chip_id = remote_chip_id;
+    p_peer->board_id = remote_board_id;
+    p_peer->asic_location = remote_asic_location;
+    p_peer->mesh_coord = remote_mesh_x | (remote_mesh_y << 6);
+    p_peer->pcie = remote_pcie;
+    p_peer->logical_eth_id = remote_logical_eth_id;
+}
+
+// Topology-free builds only, before libttsim_init: where the chip's eth links send, since their far ends run outside
+// this library. The data callback's source is valid only for the duration of the call.
+extern "C" API_EXPORT void libttsim_set_eth_callbacks(
+    decltype(s_pfn_libttsim_eth_tx_data) eth_tx_data,
+    decltype(s_pfn_libttsim_eth_tx_reg_wr) eth_tx_reg_wr
+) {
+    FpEnvGuard fpenv_guard;
+    TTSIM_VERIFY(!s_ttsim_running, ConfigurationError, "sim is already running");
+    runtime_chip();
+    TTSIM_VERIFY(eth_tx_data && eth_tx_reg_wr, ConfigurationError, "both eth callbacks are required");
+    s_pfn_libttsim_eth_tx_data = eth_tx_data;
+    s_pfn_libttsim_eth_tx_reg_wr = eth_tx_reg_wr;
+}
+
+// Topology-free builds only, between libttsim_clock calls: data arriving over the link of eth tile eth_tile, as its
+// peer sent it (eth_tx_data), into the tile's sram
+extern "C" API_EXPORT void libttsim_eth_rx_data(uint32_t eth_tile, uint32_t dest_addr, const void *p, uint32_t size) {
+    FpEnvGuard fpenv_guard;
+    TTSIM_VERIFY(s_ttsim_running, ConfigurationError, "sim is not running");
+    const ChipState *p_chip = runtime_chip();
+    TTSIM_VERIFY((eth_tile < std::size(p_chip->eth_peers)) && p_chip->eth_peers[eth_tile].connected,
+        ConfigurationError, "eth_tile=%d has no link", eth_tile);
+    TTSIM_VERIFY(!(dest_addr & 15) && !(size & 15), ConfigurationError, "dest_addr=0x%x size=0x%x", dest_addr, size);
+    TTSIM_VERIFY(in_bounds(dest_addr, size, ETH_SRAM_SIZE), ConfigurationError, "dest_addr=0x%x size=0x%x",
+        dest_addr, size);
+    eth_rx_data(eth_tile, dest_addr, p, size);
+}
+
+// Topology-free builds only, between libttsim_clock calls: a remote register write arriving over the link of eth tile
+// eth_tile, as its peer sent it (eth_tx_reg_wr)
+extern "C" API_EXPORT void libttsim_eth_rx_reg_wr(uint32_t eth_tile, uint32_t dest_addr, uint32_t data) {
+    FpEnvGuard fpenv_guard;
+    TTSIM_VERIFY(s_ttsim_running, ConfigurationError, "sim is not running");
+    const ChipState *p_chip = runtime_chip();
+    TTSIM_VERIFY((eth_tile < std::size(p_chip->eth_peers)) && p_chip->eth_peers[eth_tile].connected,
+        ConfigurationError, "eth_tile=%d has no link", eth_tile);
+    TTSIM_VERIFY(!(dest_addr & 3) && (dest_addr >= NOC_OVERLAY_BASE) && (dest_addr <= NOC_OVERLAY_LIMIT),
+        ConfigurationError, "dest_addr=0x%x is not an overlay stream register", dest_addr);
+    eth_rx_reg_wr(eth_tile, dest_addr, data);
 }
 
 // Map a bus/device/function tuple to an MMIO chip index, or g_num_mmio_chips if the slot is empty.
@@ -191,6 +326,22 @@ void libttsim_pci_dma_mem_wr_bytes(uint64_t paddr, const void *p, uint32_t size)
     TTSIM_VERIFY(s_pfn_libttsim_pci_dma_mem_wr_bytes, ConfigurationError, "DMA write callback not installed");
     fpenv_write(s_host_fpenv);
     s_pfn_libttsim_pci_dma_mem_wr_bytes(paddr, p, size);
+    s_host_fpenv = fpenv_read();
+    fpenv_write(DEFAULT_FPENV);
+}
+
+void libttsim_eth_tx_data(uint32_t eth_tile, uint32_t dest_addr, const void *p, uint32_t size) {
+    TTSIM_ASSERT(s_pfn_libttsim_eth_tx_data);
+    fpenv_write(s_host_fpenv);
+    s_pfn_libttsim_eth_tx_data(eth_tile, dest_addr, p, size);
+    s_host_fpenv = fpenv_read();
+    fpenv_write(DEFAULT_FPENV);
+}
+
+void libttsim_eth_tx_reg_wr(uint32_t eth_tile, uint32_t dest_addr, uint32_t data) {
+    TTSIM_ASSERT(s_pfn_libttsim_eth_tx_reg_wr);
+    fpenv_write(s_host_fpenv);
+    s_pfn_libttsim_eth_tx_reg_wr(eth_tile, dest_addr, data);
     s_host_fpenv = fpenv_read();
     fpenv_write(DEFAULT_FPENV);
 }

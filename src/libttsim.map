@@ -17,6 +17,11 @@
         libttsim_tile_rd_bytes; # transitional; will eventually be removed (see docs/libttsim_api.md)
         libttsim_tile_wr_bytes; # transitional; will eventually be removed (see docs/libttsim_api.md)
         libttsim_clock;
+        libttsim_set_chip_identity; # topology-free builds only
+        libttsim_set_eth_peer; # topology-free builds only
+        libttsim_set_eth_callbacks; # topology-free builds only
+        libttsim_eth_rx_data; # topology-free builds only
+        libttsim_eth_rx_reg_wr; # topology-free builds only
     local:
         *;
 };

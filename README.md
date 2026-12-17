@@ -22,7 +22,9 @@ Quasar is pre-silicon and ships as a binary only.
 
 - **Wormhole/Blackhole multichip**: `wh_x2` (N300), `wh_x8` (T3000/LoudBox), `wh_x32` (WH Galaxy),
   `bh_x2` (P300), `bh_x4` (QuietBox 2: two P300 cards), and `bh_x32` (BH Galaxy) configs are available,
-  each its own binary. Testing status is under [Known Issues](#known-issues).
+  each its own binary. Testing status is under [Known Issues](#known-issues). The topology-free `wh_dist` and
+  `bh_dist` configs simulate one chip of any system, configured and linked to its peer chips at runtime, so each
+  chip can run in its own process (see the [libttsim API](docs/libttsim_api.md)).
 
 - **Quasar**: Approaching feature complete and now alpha quality for slow dispatch mode. Some features
   remain, but the bulk of core Tensix and DM functionality is present and well tested. Can run many

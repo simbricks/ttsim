@@ -18,7 +18,9 @@ The library is a process-wide singleton. Its state lives in file-scope globals, 
 one library instance per process and the entry points are not associated with a handle or context
 object. A single library instance can present more than one chip: most builds simulate a single chip,
 but a multi-chip build exposes several chips as distinct host-visible PCIe devices through the same
-library (see [Config space](#config-space)). A typical embedding:
+library (see [Config space](#config-space)). A topology-free build instead simulates one chip of a
+larger system, whose other chips run in other processes (see
+[Runtime topology and Ethernet](#runtime-topology-and-ethernet-topology-free-builds)). A typical embedding:
 
 1. Load `libttsim.so` and resolve the entry points below (e.g. via `dlopen`/`dlsym`).
 2. Optionally install DMA callbacks with `libttsim_set_pci_dma_mem_callbacks` (required before
@@ -106,6 +108,60 @@ void libttsim_clock(uint32_t n_clocks);
 Advances the simulation by `n_clocks` clock steps, running the RISC-V cores and Tensix units. The
 host calls this to let the device make forward progress between or during register accesses. The
 simulator does not advance time on its own; it only runs inside `libttsim_clock`.
+
+### Runtime topology and Ethernet (topology-free builds)
+
+Most builds compile in a whole system: its chip count, each chip's identity (chip id, board id,
+ASIC location, harvesting) and the Ethernet links between its chips, all of which run inside the
+library. The topology-free builds, `wh_dist` and `bh_dist`, instead simulate one chip of any system.
+Its identity and the far ends of its Ethernet links are supplied at runtime, and its Ethernet traffic
+leaves and enters the library through the functions below, so that each chip of a system can run in
+its own process and the host carries the links between them. On any other build, calling these
+functions is a fatal error.
+
+```c
+void libttsim_set_chip_identity(uint32_t chip_id, uint64_t board_id, uint32_t asic_location,
+                                uint32_t harvesting_mask, uint32_t pcie, uint32_t pcie_usage,
+                                uint32_t mesh_x, uint32_t mesh_y, uint32_t routing_disabled);
+void libttsim_set_eth_peer(uint32_t eth_tile, uint32_t remote_chip_id, uint32_t remote_eth_tile,
+                           uint64_t remote_board_id, uint32_t remote_asic_location,
+                           uint32_t remote_mesh_x, uint32_t remote_mesh_y, uint32_t remote_pcie,
+                           uint32_t remote_logical_eth_id);
+void libttsim_set_eth_callbacks(
+    void (*eth_tx_data)(uint32_t eth_tile, uint32_t dest_addr, const void *src, uint32_t size),
+    void (*eth_tx_reg_wr)(uint32_t eth_tile, uint32_t dest_addr, uint32_t data));
+void libttsim_eth_rx_data(uint32_t eth_tile, uint32_t dest_addr, const void *src, uint32_t size);
+void libttsim_eth_rx_reg_wr(uint32_t eth_tile, uint32_t dest_addr, uint32_t data);
+```
+
+`libttsim_set_chip_identity` is required, exactly once, before `libttsim_init`. `chip_id` is the
+chip's id within its system (the chip reports ASIC id `chip_id + 1`), `board_id` and
+`asic_location` what it reports about its board, and `harvesting_mask` the logical mask of
+harvested Tensix rows (Wormhole, 10 bits) or columns (Blackhole, 14 bits). `pcie` (0 or 1) says
+whether the chip has a host PCIe link; `pcie_usage` is Blackhole's PCIE_USAGE telemetry value and
+must be 0 on Wormhole. `mesh_x`/`mesh_y` (each below 64) are the chip's coordinate in the Wormhole
+eth firmware's routing and `routing_disabled` turns that routing off, as on the 6U Galaxy; on
+Blackhole all three must be 0. The library does not check `pcie` against the host's use of the
+PCIe functions: a chip without a host link keeps its PCIe endpoint, and the host must not use it.
+
+`libttsim_set_eth_peer`, at most once per Ethernet tile and before `libttsim_init`, connects
+`eth_tile` to Ethernet tile `remote_eth_tile` of chip `remote_chip_id`, which must be another chip.
+The other arguments are what that chip reports in Ethernet link training, as in its own
+`libttsim_set_chip_identity`: its board id, ASIC location, mesh coordinate (which must differ from
+this chip's on Wormhole) and whether it has PCIe. `remote_logical_eth_id` is the number the remote
+chip's base firmware gives `remote_eth_tile` (Blackhole). Tiles without a peer have no link. A chip
+with no peers at all behaves like a single-chip build.
+
+If any peer is set, `libttsim_set_eth_callbacks` is required before `libttsim_init`. The library
+calls `eth_tx_data` when Ethernet tile `eth_tile` sends `size` bytes into its peer's Ethernet SRAM at
+`dest_addr` (`src` is valid only during the call), and `eth_tx_reg_wr` when it writes the 32-bit
+register `dest_addr` of its peer's Ethernet tile. Both are called from inside `libttsim_clock` and
+must not call back into the library. The host delivers each to the peer chip, in the order they were
+sent on each link, with `libttsim_eth_rx_data` and `libttsim_eth_rx_reg_wr` of the peer's library,
+naming the peer's own Ethernet tile. These two are called between `libttsim_clock` calls, require a
+link on `eth_tile`, and check what a sender is held to: data is 16-byte aligned and inside the
+Ethernet SRAM, and register writes go to 4-byte aligned overlay stream registers. The host may
+deliver later than the in-library links of compiled-in systems do, which deliver at once.
 
 ### Tile-relative access (transitional)
 

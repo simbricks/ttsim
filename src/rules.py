@@ -16,7 +16,12 @@ CONFIGS = [
     (1, 'bh_x2',  'bh',  2,  2, None),
     (1, 'bh_x4',  'bh',  4,  4, None), # QuietBox 2: two P300 cards, 2x2 mesh, all MMIO
     (1, 'bh_x32', 'bh', 32, 32, None), # BH Galaxy: 32 BH chips, 8x4 torus xy, all MMIO (BDF)
+    (0, 'wh_dist', 'wh', 1,  1, None), # one Wormhole chip of any system, configured at runtime (DIST_CONFIGS)
+    (1, 'bh_dist', 'bh', 1,  1, None), # one Blackhole chip of any system, configured at runtime (DIST_CONFIGS)
 ]
+# Topology-free configs: the chip's identity and eth peers come through the libttsim API rather than the compiled-in
+# tables, and its eth links leave the library through callbacks, so each chip of a system can run in its own process
+DIST_CONFIGS = ['wh_dist', 'bh_dist']
 
 def rules(ctx):
     compile_opts = [
@@ -85,7 +90,7 @@ def rules(ctx):
                 f'-I_out/{chip}',
             ]
 
-            c_files = ['libttsim.cpp', 'pcie.cpp', 'common.cpp', 'rv32.cpp', 'tensix.cpp', 'tile.cpp']
+            c_files = ['libttsim.cpp', 'pcie.cpp', 'common.cpp', 'rv32.cpp', 'tensix.cpp', 'tile.cpp', 'topology.cpp']
 
             o_files = []
             for file in c_files:
@@ -113,6 +118,8 @@ def rules(ctx):
             ]
             if num_mem_chips is not None:
                 gcc_opts += [f'-DNUM_MEM_CHIPS={num_mem_chips}']
+            if chip in DIST_CONFIGS:
+                gcc_opts += ['-DTTSIM_DIST=1']
             if num_chips >= 16 and ctx.host.arch == 'x86_64':
                 gcc_opts += ['-mcmodel=medium'] # required for >2GB BSS in very large (Galaxy) sims
 
